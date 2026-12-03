@@ -67,8 +67,8 @@ jobs:
       - name: Run Go vet, unit tests, 386 and race checks
         working-directory: six-networks-core
         run: |
-          test "$(go list -m all)" = "sixnet"
-          test -z "$(gofmt -l .)"
+          test "$(go list -m all | tr -d '\r')" = "sixnet"
+          test -z "$(gofmt -l . | tr -d '\r')"
           go vet ./... > "$RUNNER_TEMP/vet.log" 2>&1
           go test -count=1 ./... > "$RUNNER_TEMP/test.log" 2>&1
           GOARCH=386 go test -count=1 ./cmd/sixnet -run 'TestMonteCarlo|TestConcessionTenThousandDraws' > "$RUNNER_TEMP/test386.log" 2>&1
