@@ -1,0 +1,131 @@
+name: Verify SixNet
+run-name: Verify SixNet ${{ inputs.core_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_sha:
+        description: Reviewed six-networks-core commit (40 lowercase hex characters)
+        required: true
+        type: string
+      run_delivery:
+        description: Run Windows 3-end delivery checks (ExcelKit / DocxKit / ChartKit)
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sixnet-verify-${{ inputs.core_sha }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CORE_SHA: ${{ inputs.core_sha }}
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      PYTHONUTF8: '1'
+    steps:
+      - name: Validate requested commit SHA
+        run: '[[ "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - name: Check out reviewed core commit silently
+        env:
+          DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+        run: &checkout-core |
+          umask 077
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f -- "$key" "$hosts"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$key"
+          unset DEPLOY_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          {
+            git init --quiet six-networks-core
+            git -C six-networks-core remote add origin "git@github.com:$GITHUB_REPOSITORY_OWNER/six-networks-core.git"
+            GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts' -i '$key'" \
+              git -C six-networks-core fetch --quiet --depth=1 --no-tags origin "$CORE_SHA"
+            rm -f -- "$key" "$hosts"
+            git -C six-networks-core checkout --quiet --detach FETCH_HEAD
+            test "$(git -C six-networks-core rev-parse HEAD)" = "$CORE_SHA"
+          } > "$RUNNER_TEMP/core-checkout.log" 2>&1
+      - name: Run Go vet, unit tests, 386 and race checks
+        working-directory: six-networks-core
+        run: |
+          test "$(go list -m all)" = "sixnet"
+          test -z "$(gofmt -l .)"
+          go vet ./... > "$RUNNER_TEMP/vet.log" 2>&1
+          go test -count=1 ./... > "$RUNNER_TEMP/test.log" 2>&1
+          GOARCH=386 go test -count=1 ./cmd/sixnet -run 'TestMonteCarlo|TestConcessionTenThousandDraws' > "$RUNNER_TEMP/test386.log" 2>&1
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            CGO_ENABLED=1 go test -race ./... > "$RUNNER_TEMP/race.log" 2>&1
+          fi
+          ext=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then ext=".exe"; fi
+          go build -o "$RUNNER_TEMP/sixnet$ext" ./cmd/sixnet > "$RUNNER_TEMP/build.log" 2>&1
+          passed=$(grep -c '^ok' "$RUNNER_TEMP/test.log")
+          echo "OS=$RUNNER_OS SHA=$CORE_SHA packages_passed=$passed status=PASS"
+
+  delivery:
+    if: github.ref == 'refs/heads/main' && inputs.run_delivery
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      CORE_SHA: ${{ inputs.core_sha }}
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      PYTHONUTF8: '1'
+    steps:
+      - name: Validate requested commit SHA
+        run: '[[ "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v4
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v5
+        with:
+          python-version: '3.12'
+      - name: Check out reviewed core commit silently
+        env:
+          DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+        run: *checkout-core
+      - name: Run delivery unit tests and 3-end CLI verification
+        working-directory: six-networks-core
+        run: |
+          python -B -m unittest discover -s integration/delivery > "$RUNNER_TEMP/delivery-unit.log" 2>&1
+          npm install --prefix . --registry=https://registry.npmjs.org --include=optional \
+            --ignore-scripts --no-save --package-lock=false --no-audit --no-fund \
+            @dztabel/excel-kit@0.10.3 @dztabel/docxkit@0.2.8 @dztabel/chartkit@0.2.11 > "$RUNNER_TEMP/npm.log" 2>&1
+          go build -o sixnet.exe ./cmd/sixnet > "$RUNNER_TEMP/build.log" 2>&1
+          tools=(
+            --sixnet '["./sixnet.exe"]'
+            --excel '["node","node_modules/@dztabel/excel-kit/bin/excel-kit.cjs"]'
+            --docx '["node","node_modules/@dztabel/docxkit/npm/docx-kit.cjs"]'
+            --chart '["node","node_modules/@dztabel/chartkit/npm/chart-kit.cjs"]'
+          )
+          python -B integration/delivery/check.py "${tools[@]}" > "$RUNNER_TEMP/check.log" 2>&1
+          python -B integration/delivery/check_wuyi.py "${tools[@]}" > "$RUNNER_TEMP/check-wuyi.log" 2>&1
+          python -B integration/delivery/check_composite.py "${tools[@]}" > "$RUNNER_TEMP/check-composite.log" 2>&1
+          echo "OS=Windows SHA=$CORE_SHA delivery_checks=3/3 status=PASS"
