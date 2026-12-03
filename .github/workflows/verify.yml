@@ -57,6 +57,7 @@ jobs:
           printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
           {
             git init --quiet six-networks-core
+            git -C six-networks-core config core.autocrlf false
             git -C six-networks-core remote add origin "git@github.com:$GITHUB_REPOSITORY_OWNER/six-networks-core.git"
             GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts' -i '$key'" \
               git -C six-networks-core fetch --quiet --depth=1 --no-tags origin "$CORE_SHA"
@@ -67,14 +68,21 @@ jobs:
       - name: Run Go vet, unit tests, 386 and race checks
         working-directory: six-networks-core
         run: |
+          echo "stage=go_list"
           test "$(go list -m all | tr -d '\r')" = "sixnet"
+          echo "stage=gofmt"
           test -z "$(gofmt -l . | tr -d '\r')"
+          echo "stage=go_vet"
           go vet ./... > "$RUNNER_TEMP/vet.log" 2>&1
+          echo "stage=go_test"
           go test -count=1 ./... > "$RUNNER_TEMP/test.log" 2>&1
+          echo "stage=go_test_386"
           GOARCH=386 go test -count=1 ./cmd/sixnet -run 'TestMonteCarlo|TestConcessionTenThousandDraws' > "$RUNNER_TEMP/test386.log" 2>&1
           if [[ "$RUNNER_OS" == "Linux" ]]; then
+            echo "stage=go_test_race"
             CGO_ENABLED=1 go test -race ./... > "$RUNNER_TEMP/race.log" 2>&1
           fi
+          echo "stage=go_build"
           ext=""
           if [[ "$RUNNER_OS" == "Windows" ]]; then ext=".exe"; fi
           go build -o "$RUNNER_TEMP/sixnet$ext" ./cmd/sixnet > "$RUNNER_TEMP/build.log" 2>&1
